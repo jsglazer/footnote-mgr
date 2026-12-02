@@ -25,11 +25,7 @@ export interface TidyResult {
 // the auto triggers. Re-indexing runs before consolidation so definitions are
 // ordered by the final numbering. If the footnote set is unsafe, nothing is
 // changed and the issues are returned for the caller to surface.
-export function tidyDocument(
-	text: string,
-	config: TidyConfig,
-	options: TidyOptions,
-): TidyResult {
+export function tidyDocument(text: string, config: TidyConfig, options: TidyOptions): TidyResult {
 	if (!options.reindex && !options.consolidate) {
 		return { text, changed: false, skipped: false, issues: [] };
 	}

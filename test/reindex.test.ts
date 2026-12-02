@@ -40,3 +40,28 @@ describe('reindexDocument', () => {
 		expect(out).toBe('a[^1].\n\n```\n[^9] noise\n```\n\n[^1]: two');
 	});
 });
+
+// Update001 regression: with only ``` excluded, example syntax in inline code
+// was re-indexed and a sample definition in a ~~~ fence blocked every tidy.
+describe('reindexDocument — preserves non-footnote content (Update001)', () => {
+	const DEFAULTS = parseDelimiters('```\n~~~\n`');
+
+	it('does not rewrite footnote syntax shown in inline code', () => {
+		const text = 'Use `[^9]` syntax and text[^9].\n\n[^9]: real';
+		const { text: out } = reindexDocument(text, DEFAULTS);
+		expect(out).toBe('Use `[^9]` syntax and text[^1].\n\n[^1]: real');
+	});
+
+	it('ignores a sample definition inside a ~~~ fence', () => {
+		const text = 'a[^2]\n\n~~~\n[^3]: fake\n~~~\n\n[^2]: real';
+		const { text: out, changed } = reindexDocument(text, DEFAULTS);
+		expect(changed).toBe(true);
+		expect(out).toBe('a[^1]\n\n~~~\n[^3]: fake\n~~~\n\n[^1]: real');
+	});
+
+	it('changes nothing but the label tokens', () => {
+		const text = '\n\n```\n[^7]\n\n\n```\nx[^4]  \n\n\n[^4]: four\n';
+		const { text: out } = reindexDocument(text, DEFAULTS);
+		expect(out).toBe(text.replace('x[^4]', 'x[^1]').replace('[^4]: four', '[^1]: four'));
+	});
+});

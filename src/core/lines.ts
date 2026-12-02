@@ -31,13 +31,22 @@ export function lineStartOffsets(text: string): number[] {
 }
 
 // 0-based line index containing `offset`, given precomputed line starts.
+// Binary search for the last line start ≤ offset (O(log lines), so parsing is
+// O(refs·log lines) rather than O(refs·lines) on long notes).
 export function offsetToLine(offset: number, starts: number[]): number {
-	// Linear-from-the-end is fine for note-sized documents; binary search would
-	// be an over-optimization here.
-	for (let i = starts.length - 1; i >= 0; i--) {
-		if (offset >= (starts[i] as number)) return i;
+	let lo = 0;
+	let hi = starts.length - 1;
+	let ans = 0;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		if ((starts[mid] as number) <= offset) {
+			ans = mid;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
 	}
-	return 0;
+	return ans;
 }
 
 // A line counts as blank when it is empty or only whitespace.

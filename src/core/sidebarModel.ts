@@ -1,5 +1,6 @@
 import { DelimiterPair, ParsedFootnotes } from './types';
-import { parseFootnotes } from './tokenizer';
+import { REF_PATTERN_SOURCE, isDefinitionHead, parseFootnotes } from './tokenizer';
+import { buildMasks, isMasked } from './delimiters';
 
 // One row in the footnote sidebar. Display-only and tolerant of imperfect
 // notes (orphans / unreferenced defs are still listed), so the sidebar keeps
@@ -69,9 +70,62 @@ export function refLabelAtOffset(
 	return null;
 }
 
-// The label of the Nth reference in document order (N = 0-based). Used by the
-// shell to map the Nth rendered `.footnote-ref` element in Reading Mode to its
-// label, since Obsidian renders references in document order.
+// Fast path for editor clicks: find the `[^label]` token under the click by
+// scanning only the clicked line, and touch the whole document (via the lazy
+// `getDocText`) only when a token is actually there and exclusions must be
+// checked. Same result as refLabelAtOffset, without a full parse per click.
+export function refLabelAtClick(
+	lineText: string,
+	lineFrom: number,
+	offset: number,
+	pairs: DelimiterPair[],
+	getDocText: () => string,
+): string | null {
+	const col = offset - lineFrom;
+	const re = new RegExp(REF_PATTERN_SOURCE, 'g');
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(lineText)) !== null) {
+		const s = m.index;
+		const e = s + m[0].length;
+		if (col < s) return null;
+		if (col >= e) continue;
+		if (isDefinitionHead(lineText, s, e)) return null;
+		if (pairs.length && isMasked(lineFrom + s, buildMasks(getDocText(), pairs))) return null;
+		return m[1] as string;
+	}
+	return null;
+}
+
+// Map a Reading-mode footnote identifier (taken from the rendered element's
+// id / href / data-footnote-id, see the adapter) to a source label. A token
+// that is itself a label in the note wins when non-numeric; a numeric token is
+// Obsidian's sequential footnote number, i.e. the 1-based position of the
+// label in first-reference order. Unlike counting rendered elements, this is
+// unaffected by lazy section rendering. Null when it cannot be resolved.
+export function refLabelForRenderedId(
+	text: string,
+	pairs: DelimiterPair[],
+	token: string,
+): string | null {
+	const { refs } = parseFootnotes(text, pairs);
+	const ordered: string[] = [];
+	const seen = new Set<string>();
+	for (const r of refs) {
+		if (!seen.has(r.label)) {
+			seen.add(r.label);
+			ordered.push(r.label);
+		}
+	}
+	if (/^\d+$/.test(token)) {
+		const n = Number(token);
+		if (n >= 1 && n <= ordered.length) return ordered[n - 1] as string;
+	}
+	return seen.has(token) ? token : null;
+}
+
+// The label of the Nth reference in document order (N = 0-based). Fallback for
+// Reading Mode when the rendered element carries no usable identifier: maps the
+// Nth rendered `.footnote-ref` element to the Nth parsed reference.
 export function refLabelByIndex(
 	text: string,
 	pairs: DelimiterPair[],

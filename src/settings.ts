@@ -58,6 +58,13 @@ function themeStyle(fr: string, bg: string): HighlightThemeStyle {
 
 export const FENCED_CODE_DELIMITER = '```';
 
+// Default exclusions: backtick fences, tilde fences, and inline code spans.
+export const DEFAULT_EXCLUDED_DELIMITERS = ['```', '~~~', '`'].join('\n');
+
+// The v1.0.0/1.0.1 default (backtick fences only). A saved list that is exactly
+// this is upgraded to the new default on load; any customised list is kept.
+const LEGACY_DEFAULT_DELIMITERS = FENCED_CODE_DELIMITER;
+
 export function defaultSettings(): FootnoteMgrSettings {
 	return {
 		reindexEnabled: true,
@@ -69,7 +76,7 @@ export function defaultSettings(): FootnoteMgrSettings {
 		consolidateHeadingText: 'Footnotes',
 		consolidateHeadingLevel: 2,
 
-		excludedDelimiters: FENCED_CODE_DELIMITER,
+		excludedDelimiters: DEFAULT_EXCLUDED_DELIMITERS,
 
 		maxLines: 3,
 		showFullByDefault: false,
@@ -140,7 +147,9 @@ export function migrateSettings(raw: unknown): FootnoteMgrSettings {
 		s.consolidateHeadingLevel = clampLevel(r.consolidateHeadingLevel);
 	}
 
-	s.excludedDelimiters = readString(r.excludedDelimiters, s.excludedDelimiters);
+	const savedDelims = readString(r.excludedDelimiters, s.excludedDelimiters);
+	s.excludedDelimiters =
+		savedDelims.trim() === LEGACY_DEFAULT_DELIMITERS ? DEFAULT_EXCLUDED_DELIMITERS : savedDelims;
 
 	if (typeof r.maxLines === 'number' && Number.isFinite(r.maxLines)) {
 		s.maxLines = Math.max(1, Math.floor(r.maxLines));
@@ -181,7 +190,10 @@ export function normalizeHex(value: string): string {
 
 // Resolve the enabled colors for the active theme into concrete CSS values
 // ('' = do not apply). Used by the shell to paint the highlighted sidebar row.
-export function highlightColors(style: HighlightStyle): { fontColor: string; backgroundColor: string } {
+export function highlightColors(style: HighlightStyle): {
+	fontColor: string;
+	backgroundColor: string;
+} {
 	const theme = isDarkTheme() ? 'dark' : 'light';
 	const t = style[theme];
 	return {
@@ -319,7 +331,8 @@ export class FootnoteMgrSettingTab extends PluginSettingTab {
 			text:
 				'One delimiter pair per line. A single token is a symmetric delimiter ' +
 				'(e.g. ``` or $$ or $); two tokens are an open/close pair (e.g. <!-- -->). ' +
-				'Footnotes inside any listed region are ignored.',
+				'Fences (``` and ~~~) only match at the start of a line, and a single ` follows ' +
+				'inline-code rules. Footnotes inside any listed region are ignored.',
 			cls: 'setting-item-description',
 		});
 
@@ -338,7 +351,9 @@ export class FootnoteMgrSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Maximum lines per footnote')
-			.setDesc('How many lines of each footnote to show before it is truncated (the Full button overrides this).')
+			.setDesc(
+				'How many lines of each footnote to show before it is truncated (the Full button overrides this).',
+			)
 			.addSlider((sl) =>
 				sl
 					.setLimits(1, 20, 1)

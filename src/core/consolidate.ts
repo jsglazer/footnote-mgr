@@ -2,8 +2,8 @@ import { DelimiterPair } from './types';
 import { parseFootnotes } from './tokenizer';
 import { validateFootnotes } from './validate';
 import { buildMasks, isMasked } from './delimiters';
-import { normalizeBlankLines, removeRanges } from './docutil';
-import { splitLinesWithOffsets } from './lines';
+import { removeLineBlocks } from './docutil';
+import { lineStartOffsets, offsetToLine, splitLinesWithOffsets } from './lines';
 
 export interface ConsolidateConfig {
 	target: 'end' | 'heading';
@@ -35,12 +35,13 @@ export function consolidateDocument(
 	);
 	const defsBlock = ordered.map((d) => d.raw).join('\n\n');
 
-	// Strip all existing definition blocks, then rebuild a clean body.
-	const body = normalizeBlankLines(
-		removeRanges(
-			text,
-			parsed.defs.map((d) => ({ start: d.start, end: d.end })),
-		),
+	// Strip all existing definition blocks. Only the blank lines bordering a
+	// removed block are tidied; every other line (prose spacing, fenced code)
+	// is preserved exactly.
+	const starts = lineStartOffsets(text);
+	const body = removeLineBlocks(
+		text,
+		parsed.defs.map((d) => ({ first: d.line, last: offsetToLine(d.end, starts) })),
 	);
 
 	const result =

@@ -1,39 +1,47 @@
 import { splitLinesWithOffsets, isBlank } from './lines';
 
-export interface Range {
-	start: number;
-	end: number;
+// An inclusive range of 0-based line indices.
+export interface LineBlock {
+	first: number;
+	last: number;
 }
 
-// Remove the given half-open ranges from text. Ranges may be in any order; they
-// are sorted and applied right-to-left so earlier offsets stay valid.
-export function removeRanges(text: string, ranges: Range[]): string {
-	const sorted = [...ranges].sort((a, b) => b.start - a.start);
-	let out = text;
-	for (const r of sorted) {
-		out = out.slice(0, r.start) + out.slice(r.end);
-	}
-	return out;
-}
-
-// Collapse runs of blank lines to a single blank line and trim leading and
-// trailing blank lines. Whitespace-only lines count as blank, so the leftover
-// indentation and empty lines left behind when a definition block is removed
-// are cleaned up deterministically (which keeps the consolidation idempotent).
-export function normalizeBlankLines(text: string): string {
+// Remove whole-line blocks (footnote definitions) from text and tidy ONLY the
+// blank lines that border a removed block: each run of blank and removed lines
+// that contains at least one removed line collapses to a single blank line, or
+// disappears entirely at the start or end of the document. Every other line —
+// including runs of blank lines in prose or inside fenced code — is kept
+// byte-for-byte, so consolidation never rewrites content it does not own.
+// Deterministic, which keeps consolidation idempotent.
+export function removeLineBlocks(text: string, blocks: LineBlock[]): string {
 	const lines = splitLinesWithOffsets(text).map((l) => l.text);
-	const out: string[] = [];
-	let prevBlank = false;
-	for (const line of lines) {
-		const blank = isBlank(line);
-		if (blank) {
-			if (!prevBlank && out.length > 0) out.push('');
-			prevBlank = true;
-		} else {
-			out.push(line);
-			prevBlank = false;
-		}
+	const removed: boolean[] = new Array<boolean>(lines.length).fill(false);
+	for (const b of blocks) {
+		for (let i = b.first; i <= b.last && i < lines.length; i++) removed[i] = true;
 	}
-	while (out.length > 0 && out[out.length - 1] === '') out.pop();
+
+	const out: string[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const line = lines[i] as string;
+		if (!removed[i] && !isBlank(line)) {
+			out.push(line);
+			i++;
+			continue;
+		}
+		// A run of blank and/or removed lines.
+		let j = i;
+		let touchesRemoved = false;
+		while (j < lines.length && (removed[j] || isBlank(lines[j] as string))) {
+			if (removed[j]) touchesRemoved = true;
+			j++;
+		}
+		if (!touchesRemoved) {
+			for (let k = i; k < j; k++) out.push(lines[k] as string);
+		} else if (i > 0 && j < lines.length) {
+			out.push('');
+		}
+		i = j;
+	}
 	return out.join('\n');
 }

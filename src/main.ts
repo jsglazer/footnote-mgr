@@ -1,13 +1,4 @@
-import {
-	Editor,
-	MarkdownView,
-	Notice,
-	Plugin,
-	TFile,
-	WorkspaceLeaf,
-	debounce,
-	setIcon,
-} from 'obsidian';
+import { MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf, debounce, setIcon } from 'obsidian';
 import {
 	FootnoteMgrSettings,
 	FootnoteMgrSettingTab,
@@ -22,20 +13,31 @@ import { describeIssues } from './core/validate';
 import {
 	SidebarEntry,
 	sidebarEntriesFor,
-	refLabelAtOffset,
+	refLabelAtClick,
 	refLabelByIndex,
+	refLabelForRenderedId,
 } from './core/sidebarModel';
 import {
 	addRightRibbonButton,
 	closestFootnoteRef,
 	createEditorClickExtension,
+	footnoteRefIdentifier,
 	footnoteRefIndexInRoot,
+	isEditorComposing,
 	patchManualSave,
 	EditorClick,
 } from './obsidian/adapter';
+import { writeMinimalEdits } from './obsidian/editorWrite';
 
 const AUTO_INTERVAL_MS = 2 * 60 * 1000; // recurring 2-minute auto pass
 const STATUS_CLEAR_MS = 4000;
+const OPEN_PASS_DELAY_MS = 50;
+// The recurring auto pass waits until the user has stopped typing this long.
+const TYPING_QUIET_MS = 3000;
+
+// What started a tidy pass. Everything but 'manual' is an automatic pass that
+// only runs the capabilities whose Automatic switch is on.
+export type TidyTrigger = 'manual' | 'open' | 'save' | 'interval';
 
 export default class FootnoteMgrPlugin extends Plugin {
 	settings: FootnoteMgrSettings = defaultSettings();
@@ -46,6 +48,8 @@ export default class FootnoteMgrPlugin extends Plugin {
 
 	private statusBarEl: HTMLElement | null = null;
 	private statusTimer = 0;
+	private openPassTimer = 0;
+	private lastEditAt = 0;
 	private lastActiveMarkdownFile: TFile | null = null;
 	private cleanups: Array<() => void> = [];
 	private debouncedRefresh = debounce(() => this._refreshSidebar(), 200, true);
@@ -84,23 +88,29 @@ export default class FootnoteMgrPlugin extends Plugin {
 		this.registerDomEvent(activeDocument, 'click', (evt) => this.onReadingClick(evt));
 
 		// Keep the sidebar in sync with edits and file switches.
-		this.registerEvent(this.app.workspace.on('editor-change', () => this.debouncedRefresh()));
+		this.registerEvent(
+			this.app.workspace.on('editor-change', () => {
+				this.lastEditAt = Date.now();
+				this.debouncedRefresh();
+			}),
+		);
 		this.registerEvent(
 			this.app.workspace.on('file-open', (file) => {
 				this.updateLastActiveMarkdownFile(file);
 				this._refreshSidebar();
-				// Auto pass on open (only capabilities set to Automatic).
-				window.setTimeout(() => this.tidyActiveEditor(true), 50);
+				this.scheduleOpenPass();
 			}),
 		);
 
 		// Manual save (Cmd/Ctrl+S) → auto pass. Uses an internal-command wrap
 		// confined to the adapter; unpatched on unload.
-		const unpatch = patchManualSave(this.app, () => this.tidyActiveEditor(true));
+		const unpatch = patchManualSave(this.app, () => this.tidyActiveEditor('save'));
 		this.cleanups.push(unpatch);
 
 		// Recurring 2-minute auto pass while a note is active.
-		this.registerInterval(window.setInterval(() => this.tidyActiveEditor(true), AUTO_INTERVAL_MS));
+		this.registerInterval(
+			window.setInterval(() => this.tidyActiveEditor('interval'), AUTO_INTERVAL_MS),
+		);
 
 		this.app.workspace.onLayoutReady(() => {
 			this.updateLastActiveMarkdownFile(this.app.workspace.getActiveFile());
@@ -131,7 +141,18 @@ export default class FootnoteMgrPlugin extends Plugin {
 			}
 		}
 		this.cleanups = [];
+		// No timer may fire into a disabled plugin (a pending open pass could
+		// otherwise still mutate the note).
+		this.debouncedRefresh.cancel();
+		window.clearTimeout(this.openPassTimer);
 		window.clearTimeout(this.statusTimer);
+	}
+
+	// Auto pass shortly after a file opens (only capabilities set to Automatic).
+	// A newer open supersedes a pending one; onunload cancels it.
+	private scheduleOpenPass(): void {
+		window.clearTimeout(this.openPassTimer);
+		this.openPassTimer = window.setTimeout(() => this.tidyActiveEditor('open'), OPEN_PASS_DELAY_MS);
 	}
 
 	async loadSettings(): Promise<void> {
@@ -159,14 +180,22 @@ export default class FootnoteMgrPlugin extends Plugin {
 	// is on the sidebar. Read from the live editor buffer so the sidebar reflects
 	// unsaved edits.
 	private activeDocText(): string | null {
+		return this.targetMarkdownView()?.getViewData() ?? null;
+	}
+
+	// The active MarkdownView, or — when focus is elsewhere (e.g. the sidebar,
+	// whose Refresh button takes focus when clicked) — the open view of the last
+	// active markdown note. Shared by the sidebar and manual tidy so both act on
+	// the same note.
+	private targetMarkdownView(): MarkdownView | null {
 		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (view) return view.getViewData();
+		if (view) return view;
 
 		const file = this.lastActiveMarkdownFile;
 		if (!file) return null;
 		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
 			if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) {
-				return leaf.view.getViewData();
+				return leaf.view;
 			}
 		}
 		return null;
@@ -261,10 +290,12 @@ export default class FootnoteMgrPlugin extends Plugin {
 
 	private onEditorClick(click: EditorClick, _event: MouseEvent): boolean {
 		if (!this.idxHighlight) return false;
-		const label = refLabelAtOffset(
-			click.docText,
-			parseDelimiters(this.settings.excludedDelimiters),
+		const label = refLabelAtClick(
+			click.lineText,
+			click.lineFrom,
 			click.offset,
+			parseDelimiters(this.settings.excludedDelimiters),
+			click.docText,
 		);
 		if (label) this.getSidebarView()?.highlight(label);
 		// Additive: never consume the click, so normal editor behavior is intact.
@@ -276,13 +307,19 @@ export default class FootnoteMgrPlugin extends Plugin {
 		const el = closestFootnoteRef(evt.target);
 		if (!el) return;
 
-		const root = el.closest<HTMLElement>('.markdown-preview-view') ?? activeDocument.body;
-		const index = footnoteRefIndexInRoot(el, root);
-		if (index < 0) return;
-
 		const text = this.activeDocText();
 		if (text === null) return;
-		const label = refLabelByIndex(text, parseDelimiters(this.settings.excludedDelimiters), index);
+		const pairs = parseDelimiters(this.settings.excludedDelimiters);
+
+		// Prefer the identifier Obsidian rendered onto the element; fall back to
+		// the element's position among the rendered references.
+		const token = footnoteRefIdentifier(el);
+		let label = token ? refLabelForRenderedId(text, pairs, token) : null;
+		if (!label) {
+			const root = el.closest<HTMLElement>('.markdown-preview-view') ?? activeDocument.body;
+			const index = footnoteRefIndexInRoot(el, root);
+			if (index >= 0) label = refLabelByIndex(text, pairs, index);
+		}
 		if (label) this.getSidebarView()?.highlight(label);
 	}
 
@@ -291,17 +328,24 @@ export default class FootnoteMgrPlugin extends Plugin {
 	// Manual invocation (command palette / sidebar refresh button): runs every
 	// enabled capability regardless of its manual-vs-automatic setting.
 	async runManualTidy(): Promise<void> {
-		this.tidyActiveEditor(false);
+		this.tidyActiveEditor('manual');
 		this._refreshSidebar();
 	}
 
-	// Runs a tidy pass on the active markdown editor. `auto` selects between the
-	// automatic subset (capabilities whose Automatic switch is on) and the full
-	// manual set. Reading Mode is never mutated; edits go through a single editor
-	// transaction so cursor, selection, scroll, and undo are preserved.
-	private tidyActiveEditor(auto: boolean): void {
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+	// Runs a tidy pass. A manual pass targets the active markdown editor or, when
+	// the sidebar has focus, the last active note (targetMarkdownView); automatic
+	// passes only ever touch the active editor. Automatic passes never run during
+	// an IME composition, and the recurring pass also waits until typing has been
+	// quiet for TYPING_QUIET_MS. Reading Mode is never mutated; edits go through
+	// one editor transaction of minimal changes so the caret and undo survive.
+	private tidyActiveEditor(trigger: TidyTrigger): void {
+		const auto = trigger !== 'manual';
+		const view = auto
+			? this.app.workspace.getActiveViewOfType(MarkdownView)
+			: this.targetMarkdownView();
 		if (!view || view.getMode() === 'preview') return;
+		if (auto && isEditorComposing(view.editor)) return;
+		if (trigger === 'interval' && Date.now() - this.lastEditAt < TYPING_QUIET_MS) return;
 
 		const options = auto
 			? {
@@ -329,21 +373,9 @@ export default class FootnoteMgrPlugin extends Plugin {
 			return;
 		}
 
-		this.writeViaTransaction(editor, oldText, result.text);
+		writeMinimalEdits(editor, oldText, result.text);
 		this.flashStatus();
 		this.debouncedRefresh();
-	}
-
-	// The ONLY document write path: a single Obsidian Editor transaction. No
-	// vault.modify / editor.setValue writes exist anywhere in the plugin.
-	private writeViaTransaction(editor: Editor, oldText: string, newText: string): void {
-		const cursorOffset = editor.posToOffset(editor.getCursor());
-		const scroll = editor.getScrollInfo();
-		editor.transaction({
-			changes: [{ from: { line: 0, ch: 0 }, to: editor.offsetToPos(oldText.length), text: newText }],
-			selection: { from: editor.offsetToPos(Math.min(cursorOffset, newText.length)) },
-		});
-		editor.scrollTo(scroll.left, scroll.top);
 	}
 
 	private flashStatus(message = 'Footnotes tidied'): void {

@@ -60,8 +60,13 @@ export class Setting {
 	}
 }
 
+// Synchronous pass-through with the Debouncer's cancel()/run() so plugin code
+// that tears its debouncers down on unload can be exercised.
 export function debounce<T extends (...args: any[]) => any>(fn: T): T {
-	return fn;
+	const d: any = (...args: any[]) => fn(...args);
+	d.cancel = () => d;
+	d.run = () => undefined;
+	return d as T;
 }
 export function setIcon(): void {}
 export function normalizePath(path: string): string {

@@ -40,6 +40,8 @@ function themeStyle(fr, bg) {
   return { fr: colorOption(fr), bg: colorOption(bg) };
 }
 var FENCED_CODE_DELIMITER = "```";
+var DEFAULT_EXCLUDED_DELIMITERS = ["```", "~~~", "`"].join("\n");
+var LEGACY_DEFAULT_DELIMITERS = FENCED_CODE_DELIMITER;
 function defaultSettings() {
   return {
     reindexEnabled: true,
@@ -49,7 +51,7 @@ function defaultSettings() {
     consolidateTarget: "end",
     consolidateHeadingText: "Footnotes",
     consolidateHeadingLevel: 2,
-    excludedDelimiters: FENCED_CODE_DELIMITER,
+    excludedDelimiters: DEFAULT_EXCLUDED_DELIMITERS,
     maxLines: 3,
     showFullByDefault: false,
     idxHighlightEnabled: true,
@@ -101,7 +103,8 @@ function migrateSettings(raw) {
   if (typeof r.consolidateHeadingLevel === "number") {
     s.consolidateHeadingLevel = clampLevel(r.consolidateHeadingLevel);
   }
-  s.excludedDelimiters = readString(r.excludedDelimiters, s.excludedDelimiters);
+  const savedDelims = readString(r.excludedDelimiters, s.excludedDelimiters);
+  s.excludedDelimiters = savedDelims.trim() === LEGACY_DEFAULT_DELIMITERS ? DEFAULT_EXCLUDED_DELIMITERS : savedDelims;
   if (typeof r.maxLines === "number" && Number.isFinite(r.maxLines)) {
     s.maxLines = Math.max(1, Math.floor(r.maxLines));
   }
@@ -227,7 +230,7 @@ var FootnoteMgrSettingTab = class extends import_obsidian.PluginSettingTab {
   renderParserSection(containerEl) {
     new import_obsidian.Setting(containerEl).setName("Parser exclusions").setHeading();
     containerEl.createEl("p", {
-      text: "One delimiter pair per line. A single token is a symmetric delimiter (e.g. ``` or $$ or $); two tokens are an open/close pair (e.g. <!-- -->). Footnotes inside any listed region are ignored.",
+      text: "One delimiter pair per line. A single token is a symmetric delimiter (e.g. ``` or $$ or $); two tokens are an open/close pair (e.g. <!-- -->). Fences (``` and ~~~) only match at the start of a line, and a single ` follows inline-code rules. Footnotes inside any listed region are ignored.",
       cls: "setting-item-description"
     });
     new import_obsidian.Setting(containerEl).setClass("fm-delimiter-setting").addTextArea((ta) => {
@@ -241,7 +244,9 @@ var FootnoteMgrSettingTab = class extends import_obsidian.PluginSettingTab {
   }
   renderSidebarSection(containerEl) {
     new import_obsidian.Setting(containerEl).setName("Sidebar").setHeading();
-    new import_obsidian.Setting(containerEl).setName("Maximum lines per footnote").setDesc("How many lines of each footnote to show before it is truncated (the Full button overrides this).").addSlider(
+    new import_obsidian.Setting(containerEl).setName("Maximum lines per footnote").setDesc(
+      "How many lines of each footnote to show before it is truncated (the Full button overrides this)."
+    ).addSlider(
       (sl) => sl.setLimits(1, 20, 1).setValue(this.plugin.settings.maxLines).setDynamicTooltip().onChange(async (v) => {
         this.plugin.settings.maxLines = v;
         await this.save();
@@ -390,10 +395,12 @@ var FootnoteMgrSettingTab = class extends import_obsidian.PluginSettingTab {
 var import_obsidian2 = require("obsidian");
 var SIDEBAR_VIEW_TYPE = "footnote-mgr-sidebar";
 var FootnoteSidebarView = class extends import_obsidian2.ItemView {
+  // note the list was last built for
   constructor(leaf, plugin) {
     super(leaf);
     this.rowsByLabel = /* @__PURE__ */ new Map();
     this.highlighted = null;
+    this.renderedPath = null;
     this.plugin = plugin;
   }
   getViewType() {
@@ -408,11 +415,23 @@ var FootnoteSidebarView = class extends import_obsidian2.ItemView {
   async onOpen() {
     this.render();
   }
+  // Rebuild the list. A row highlighted before the rebuild (Idx) is
+  // re-highlighted afterwards — without scrolling — so typing in the note
+  // (which re-renders every ~200 ms) no longer silently drops the highlight.
   render() {
-    const root = this.containerEl.children[1];
+    var _a, _b;
+    const root = this.contentEl;
+    const path = (_b = (_a = this.plugin.getActiveMarkdownFile()) == null ? void 0 : _a.path) != null ? _b : null;
+    const keep = path === this.renderedPath ? this.highlighted : null;
+    this.renderedPath = path;
     root.empty();
     root.addClass("fm-sidebar");
     this.rowsByLabel.clear();
+    this.highlighted = null;
+    this.renderContent(root);
+    if (keep !== null) this.applyHighlight(keep, false);
+  }
+  renderContent(root) {
     root.createEl("div", { text: "Footnotes", cls: "fm-sidebar-title" });
     const file = this.plugin.getActiveMarkdownFile();
     if (!file) {
@@ -485,13 +504,20 @@ var FootnoteSidebarView = class extends import_obsidian2.ItemView {
   // Highlight the row for `label` (clearing any prior highlight) and scroll it
   // into view. Called when a reference is clicked in the document with Idx on.
   highlight(label) {
+    this.applyHighlight(label, true);
+  }
+  // Current highlighted label (null when none). Exposed for tests.
+  get highlightedLabel() {
+    return this.highlighted;
+  }
+  applyHighlight(label, scroll) {
     this.clearHighlight();
     const row = this.rowsByLabel.get(label);
     if (!row) return;
     const c = highlightColors(this.plugin.settings.highlightStyle);
     row.addClass("fm-row-highlight");
     row.setCssStyles({ color: c.fontColor, backgroundColor: c.backgroundColor });
-    row.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (scroll) row.scrollIntoView({ block: "center", behavior: "smooth" });
     this.highlighted = label;
   }
   clearHighlight() {
@@ -519,39 +545,101 @@ function parseDelimiters(config) {
   }
   return pairs;
 }
+var FENCE = /^(`{3,}|~{3,})$/;
+function isFenceDelimiter(p) {
+  return FENCE.test(p.open) && FENCE.test(p.close);
+}
+function isCodeSpanDelimiter(p) {
+  return p.open === "`" && p.close === "`";
+}
+function atLineStart(text, i) {
+  let spaces = 0;
+  for (let j = i - 1; j >= 0; j--) {
+    const c = text[j];
+    if (c === "\n") return true;
+    if (c === " " && ++spaces <= 3) continue;
+    return false;
+  }
+  return true;
+}
+function findFenceClose(text, close, from) {
+  let idx = text.indexOf(close, from);
+  while (idx !== -1) {
+    if (atLineStart(text, idx)) return idx;
+    idx = text.indexOf(close, idx + 1);
+  }
+  return -1;
+}
+function backtickRun(text, i) {
+  let n = 0;
+  while (text[i + n] === "`") n++;
+  return n;
+}
+function codeSpanEnd(text, i, runLen) {
+  let j = i + runLen;
+  while (j < text.length) {
+    const c = text[j];
+    if (c === "`") {
+      const r = backtickRun(text, j);
+      if (r === runLen) return j + r;
+      j += r;
+      continue;
+    }
+    if (c === "\n") {
+      let k = j + 1;
+      while (k < text.length && (text[k] === " " || text[k] === "	")) k++;
+      if (k >= text.length || text[k] === "\n") return -1;
+    }
+    j++;
+  }
+  return -1;
+}
 function buildMasks(text, pairs) {
   const masks = [];
   if (pairs.length === 0) return masks;
   const sorted = [...pairs].sort((a, b) => b.open.length - a.open.length);
   const n = text.length;
   let i = 0;
-  while (i < n) {
-    let matched = null;
+  scan: while (i < n) {
     for (const p of sorted) {
-      if (p.open.length > 0 && text.startsWith(p.open, i)) {
-        matched = p;
-        break;
+      if (p.open.length === 0 || !text.startsWith(p.open, i)) continue;
+      if (isCodeSpanDelimiter(p)) {
+        const run = backtickRun(text, i);
+        const end2 = codeSpanEnd(text, i, run);
+        if (end2 === -1) {
+          i += run;
+        } else {
+          masks.push({ start: i, end: end2 });
+          i = end2;
+        }
+        continue scan;
       }
+      const fence = isFenceDelimiter(p);
+      if (fence && !atLineStart(text, i)) continue;
+      const contentStart = i + p.open.length;
+      const closeIdx = fence ? findFenceClose(text, p.close, contentStart) : text.indexOf(p.close, contentStart);
+      if (closeIdx === -1) {
+        masks.push({ start: i, end: n });
+        break scan;
+      }
+      const end = closeIdx + p.close.length;
+      masks.push({ start: i, end });
+      i = end;
+      continue scan;
     }
-    if (!matched) {
-      i++;
-      continue;
-    }
-    const contentStart = i + matched.open.length;
-    const closeIdx = text.indexOf(matched.close, contentStart);
-    if (closeIdx === -1) {
-      masks.push({ start: i, end: n });
-      break;
-    }
-    const end = closeIdx + matched.close.length;
-    masks.push({ start: i, end });
-    i = end;
+    i++;
   }
   return masks;
 }
 function isMasked(offset, masks) {
-  for (const m of masks) {
-    if (offset >= m.start && offset < m.end) return true;
+  let lo = 0;
+  let hi = masks.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    const m = masks[mid];
+    if (offset < m.start) hi = mid - 1;
+    else if (offset >= m.end) lo = mid + 1;
+    else return true;
   }
   return false;
 }
@@ -576,10 +664,19 @@ function lineStartOffsets(text) {
   return starts;
 }
 function offsetToLine(offset, starts) {
-  for (let i = starts.length - 1; i >= 0; i--) {
-    if (offset >= starts[i]) return i;
+  let lo = 0;
+  let hi = starts.length - 1;
+  let ans = 0;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    if (starts[mid] <= offset) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return 0;
+  return ans;
 }
 function isBlank(line) {
   return /^\s*$/.test(line);
@@ -594,7 +691,8 @@ function dedent(line) {
 }
 
 // src/core/tokenizer.ts
-var REF_PATTERN = /\[\^([^\]\s]+)\]/g;
+var REF_PATTERN_SOURCE = "\\[\\^([^\\]\\s]+)\\]";
+var REF_PATTERN = new RegExp(REF_PATTERN_SOURCE, "g");
 var DEF_LINE = /^( {0,3})\[\^([^\]\s]+)\]:/;
 function parseFootnotes(text, pairs) {
   const masks = buildMasks(text, pairs);
@@ -770,29 +868,34 @@ function reindexDocument(text, pairs) {
 }
 
 // src/core/docutil.ts
-function removeRanges(text, ranges) {
-  const sorted = [...ranges].sort((a, b) => b.start - a.start);
-  let out = text;
-  for (const r of sorted) {
-    out = out.slice(0, r.start) + out.slice(r.end);
-  }
-  return out;
-}
-function normalizeBlankLines(text) {
+function removeLineBlocks(text, blocks) {
   const lines = splitLinesWithOffsets(text).map((l) => l.text);
-  const out = [];
-  let prevBlank = false;
-  for (const line of lines) {
-    const blank = isBlank(line);
-    if (blank) {
-      if (!prevBlank && out.length > 0) out.push("");
-      prevBlank = true;
-    } else {
-      out.push(line);
-      prevBlank = false;
-    }
+  const removed = new Array(lines.length).fill(false);
+  for (const b of blocks) {
+    for (let i2 = b.first; i2 <= b.last && i2 < lines.length; i2++) removed[i2] = true;
   }
-  while (out.length > 0 && out[out.length - 1] === "") out.pop();
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!removed[i] && !isBlank(line)) {
+      out.push(line);
+      i++;
+      continue;
+    }
+    let j = i;
+    let touchesRemoved = false;
+    while (j < lines.length && (removed[j] || isBlank(lines[j]))) {
+      if (removed[j]) touchesRemoved = true;
+      j++;
+    }
+    if (!touchesRemoved) {
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    } else if (i > 0 && j < lines.length) {
+      out.push("");
+    }
+    i = j;
+  }
   return out.join("\n");
 }
 
@@ -812,11 +915,10 @@ function consolidateDocument(text, pairs, config) {
     }
   );
   const defsBlock = ordered.map((d) => d.raw).join("\n\n");
-  const body = normalizeBlankLines(
-    removeRanges(
-      text,
-      parsed.defs.map((d) => ({ start: d.start, end: d.end }))
-    )
+  const starts = lineStartOffsets(text);
+  const body = removeLineBlocks(
+    text,
+    parsed.defs.map((d) => ({ first: d.line, last: offsetToLine(d.end, starts) }))
   );
   const result = config.target === "heading" ? insertUnderHeading(body, config, defsBlock, pairs) : appendAtEnd(body, defsBlock);
   return { text: result, changed: result !== text };
@@ -934,12 +1036,36 @@ function buildSidebarEntries(parsed) {
 function sidebarEntriesFor(text, pairs) {
   return buildSidebarEntries(parseFootnotes(text, pairs));
 }
-function refLabelAtOffset(text, pairs, offset) {
-  const { refs } = parseFootnotes(text, pairs);
-  for (const r of refs) {
-    if (offset >= r.start && offset < r.end) return r.label;
+function refLabelAtClick(lineText, lineFrom, offset, pairs, getDocText) {
+  const col = offset - lineFrom;
+  const re = new RegExp(REF_PATTERN_SOURCE, "g");
+  let m;
+  while ((m = re.exec(lineText)) !== null) {
+    const s = m.index;
+    const e = s + m[0].length;
+    if (col < s) return null;
+    if (col >= e) continue;
+    if (isDefinitionHead(lineText, s, e)) return null;
+    if (pairs.length && isMasked(lineFrom + s, buildMasks(getDocText(), pairs))) return null;
+    return m[1];
   }
   return null;
+}
+function refLabelForRenderedId(text, pairs, token) {
+  const { refs } = parseFootnotes(text, pairs);
+  const ordered = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const r of refs) {
+    if (!seen.has(r.label)) {
+      seen.add(r.label);
+      ordered.push(r.label);
+    }
+  }
+  if (/^\d+$/.test(token)) {
+    const n = Number(token);
+    if (n >= 1 && n <= ordered.length) return ordered[n - 1];
+  }
+  return seen.has(token) ? token : null;
 }
 function refLabelByIndex(text, pairs, index) {
   const { refs } = parseFootnotes(text, pairs);
@@ -949,19 +1075,45 @@ function refLabelByIndex(text, pairs, index) {
 
 // src/obsidian/adapter.ts
 var import_view = require("@codemirror/view");
+var CALLBACK_KEYS = [
+  "callback",
+  "checkCallback",
+  "editorCallback",
+  "editorCheckCallback"
+];
 function patchManualSave(app, onSave) {
   var _a;
   const commands = app.commands;
   const cmd = (_a = commands == null ? void 0 : commands.commands) == null ? void 0 : _a["editor:save-file"];
   if (!cmd) return () => void 0;
-  const original = cmd.callback;
-  cmd.callback = () => {
-    original == null ? void 0 : original();
-    onSave();
+  const runTidy = () => {
+    try {
+      onSave();
+    } catch (err) {
+      console.error("Footnote Manager: tidy on save failed", err);
+    }
   };
+  const restores = [];
+  for (const key of CALLBACK_KEYS) {
+    const original = cmd[key];
+    if (typeof original !== "function") continue;
+    const isCheck = key === "checkCallback" || key === "editorCheckCallback";
+    const wrapper = function(...args) {
+      if (!(isCheck && args[0] === true)) runTidy();
+      return original.apply(this, args);
+    };
+    cmd[key] = wrapper;
+    restores.push(() => {
+      if (cmd[key] === wrapper) cmd[key] = original;
+    });
+  }
   return () => {
-    cmd.callback = original;
+    for (const restore of restores) restore();
   };
+}
+function isEditorComposing(editor) {
+  const cm = editor == null ? void 0 : editor.cm;
+  return (cm == null ? void 0 : cm.composing) === true;
 }
 function addRightRibbonButton(app, icon, label, onClick, setIcon2) {
   var _a;
@@ -1006,6 +1158,31 @@ function closestFootnoteRef(target) {
   if (!(target instanceof HTMLElement)) return null;
   return target.closest(FOOTNOTE_REF_SELECTOR);
 }
+function footnoteRefIdentifier(el) {
+  var _a, _b, _c;
+  const link = el.matches("a") ? el : el.querySelector("a");
+  const href = (_a = link == null ? void 0 : link.getAttribute("href")) != null ? _a : null;
+  const candidates = [
+    el.getAttribute("data-footnote-id"),
+    el.id || null,
+    href && href.startsWith("#") ? href.slice(1) : null
+  ];
+  for (const c of candidates) {
+    const token = parseFootnoteIdToken(c);
+    if (token) return token;
+  }
+  const text = (_c = (_b = (link != null ? link : el).textContent) == null ? void 0 : _b.replace(/[[\]\s]/g, "")) != null ? _c : "";
+  return text || null;
+}
+function parseFootnoteIdToken(raw) {
+  if (!raw) return null;
+  const m = /^fn(?:ref)?[-:]?(.+)$/i.exec(raw);
+  if (!m) return null;
+  let token = m[1];
+  token = token.replace(/:\d+$/, "");
+  token = token.replace(/-[0-9a-f]{6,}(?:-\d+)?$/i, "");
+  return token || null;
+}
 function footnoteRefIndexInRoot(el, root) {
   const all = Array.from(root.querySelectorAll(FOOTNOTE_REF_SELECTOR));
   return all.indexOf(el);
@@ -1015,7 +1192,16 @@ function createEditorClickExtension(handler) {
     mousedown: (event, view) => {
       const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
       if (pos == null) return false;
-      const consumed = handler({ docText: view.state.doc.toString(), offset: pos }, event);
+      const line = view.state.doc.lineAt(pos);
+      const consumed = handler(
+        {
+          offset: pos,
+          lineText: line.text,
+          lineFrom: line.from,
+          docText: () => view.state.doc.toString()
+        },
+        event
+      );
       if (consumed) {
         event.preventDefault();
         return true;
@@ -1025,9 +1211,229 @@ function createEditorClickExtension(handler) {
   });
 }
 
+// src/core/diff.ts
+var MAX_EDIT_DISTANCE = 1e3;
+function computeEdits(oldText, newText) {
+  if (oldText === newText) return [];
+  const oldS = oldText + "\n";
+  const newS = newText + "\n";
+  const a = splitKeepNewlines(oldS);
+  const b = splitKeepNewlines(newS);
+  const hunks = diffLines(a, b);
+  if (hunks === null) {
+    const e = trimEdit(oldText, 0, oldText.length, newText);
+    return e ? [e] : [];
+  }
+  const aStarts = cumulativeStarts(a);
+  const bStarts = cumulativeStarts(b);
+  const raw = [];
+  const push = (a0, a1, b0, b1) => {
+    const insert = newS.slice(bStarts[b0], bStarts[b1]);
+    const e = trimEdit(oldS, aStarts[a0], aStarts[a1], insert);
+    if (e) raw.push(e);
+  };
+  for (const h of hunks) {
+    if (h.a1 - h.a0 === h.b1 - h.b0) {
+      for (let k = 0; k < h.a1 - h.a0; k++) push(h.a0 + k, h.a0 + k + 1, h.b0 + k, h.b0 + k + 1);
+    } else {
+      push(h.a0, h.a1, h.b0, h.b1);
+    }
+  }
+  const end = oldText.length;
+  const edits = [];
+  for (const e of raw) {
+    let fixed;
+    if (e.from > end) {
+      fixed = { from: end, to: end, insert: "\n" + e.insert.slice(0, -1) };
+    } else if (e.to > end && e.insert === "") {
+      fixed = { from: Math.max(0, e.from - 1), to: end, insert: "" };
+    } else if (e.to > end) {
+      fixed = { from: e.from, to: end, insert: e.insert.slice(0, -1) };
+    } else {
+      fixed = e;
+    }
+    if (fixed.from !== fixed.to || fixed.insert !== "") edits.push(fixed);
+  }
+  return edits;
+}
+function splitKeepNewlines(text) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      out.push(text.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < text.length) out.push(text.slice(start));
+  return out;
+}
+function cumulativeStarts(lines) {
+  const starts = [0];
+  let acc = 0;
+  for (const l of lines) {
+    acc += l.length;
+    starts.push(acc);
+  }
+  return starts;
+}
+function trimEdit(old, from, to, insert) {
+  const maxP = Math.min(to - from, insert.length);
+  let p = 0;
+  while (p < maxP && old.charCodeAt(from + p) === insert.charCodeAt(p)) p++;
+  const maxS = maxP - p;
+  let s = 0;
+  while (s < maxS && old.charCodeAt(to - 1 - s) === insert.charCodeAt(insert.length - 1 - s)) s++;
+  const f = from + p;
+  const t = to - s;
+  const ins = insert.slice(p, insert.length - s);
+  if (f === t && ins === "") return null;
+  return { from: f, to: t, insert: ins };
+}
+function diffLines(a, b) {
+  const anchors = weightedAnchors(a, b);
+  const matches = [];
+  let pa = 0;
+  let pb = 0;
+  let budget = MAX_EDIT_DISTANCE;
+  for (const [i, j] of [...anchors, [a.length, b.length]]) {
+    const sub = myersMatches(a.slice(pa, i), b.slice(pb, j), budget);
+    if (sub === null) return null;
+    budget -= sub.d;
+    for (const [x, y] of sub.matches) matches.push([pa + x, pb + y]);
+    if (i < a.length) matches.push([i, j]);
+    pa = i + 1;
+    pb = j + 1;
+  }
+  const hunks = [];
+  let qa = 0;
+  let qb = 0;
+  for (const [i, j] of matches) {
+    if (i > qa || j > qb) hunks.push({ a0: qa, a1: i, b0: qb, b1: j });
+    qa = i + 1;
+    qb = j + 1;
+  }
+  if (qa < a.length || qb < b.length) hunks.push({ a0: qa, a1: a.length, b0: qb, b1: b.length });
+  return hunks;
+}
+var MAX_ANCHORS = 2e3;
+function weightedAnchors(a, b) {
+  var _a;
+  const countA = /* @__PURE__ */ new Map();
+  const countB = /* @__PURE__ */ new Map();
+  const posB = /* @__PURE__ */ new Map();
+  for (const l of a) countA.set(l, ((_a = countA.get(l)) != null ? _a : 0) + 1);
+  b.forEach((l, j) => {
+    var _a2;
+    countB.set(l, ((_a2 = countB.get(l)) != null ? _a2 : 0) + 1);
+    posB.set(l, j);
+  });
+  const cand = [];
+  a.forEach((l, i) => {
+    if (l.trim() === "" || countA.get(l) !== 1 || countB.get(l) !== 1) return;
+    cand.push([i, posB.get(l), l.length]);
+  });
+  if (cand.length === 0 || cand.length > MAX_ANCHORS) return [];
+  const best = new Array(cand.length).fill(0);
+  const prev = new Array(cand.length).fill(-1);
+  let top = 0;
+  for (let x = 0; x < cand.length; x++) {
+    const [, jx, wx] = cand[x];
+    best[x] = wx;
+    for (let y = 0; y < x; y++) {
+      const [, jy] = cand[y];
+      if (jy < jx && best[y] + wx > best[x]) {
+        best[x] = best[y] + wx;
+        prev[x] = y;
+      }
+    }
+    if (best[x] > best[top]) top = x;
+  }
+  const out = [];
+  for (let x = top; x !== -1; x = prev[x]) {
+    const [i, j] = cand[x];
+    out.push([i, j]);
+  }
+  return out.reverse();
+}
+function myersMatches(a, b, budget) {
+  const n = a.length;
+  const m = b.length;
+  const limit = Math.min(n + m, Math.max(0, budget));
+  const off = limit + 1;
+  const v = new Int32Array(2 * limit + 3);
+  const trace = [];
+  let found = -1;
+  outer: for (let d = 0; d <= limit; d++) {
+    trace.push(v.slice(off - d, off + d + 1));
+    for (let k = -d; k <= d; k += 2) {
+      let x2;
+      if (k === -d || k !== d && v[off + k - 1] < v[off + k + 1]) {
+        x2 = v[off + k + 1];
+      } else {
+        x2 = v[off + k - 1] + 1;
+      }
+      let y2 = x2 - k;
+      while (x2 < n && y2 < m && a[x2] === b[y2]) {
+        x2++;
+        y2++;
+      }
+      v[off + k] = x2;
+      if (x2 >= n && y2 >= m) {
+        found = d;
+        break outer;
+      }
+    }
+  }
+  if (found === -1) return null;
+  const matches = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const snap = trace[d];
+    const get = (k2) => snap[k2 + d];
+    const k = x - y;
+    const down = k === -d || k !== d && get(k - 1) < get(k + 1);
+    const prevK = down ? k + 1 : k - 1;
+    const prevX = get(prevK);
+    const prevY = prevX - prevK;
+    const xStart = down ? prevX : prevX + 1;
+    const yStart = xStart - k;
+    while (x > xStart && y > yStart) {
+      x--;
+      y--;
+      matches.push([x, y]);
+    }
+    x = prevX;
+    y = prevY;
+  }
+  while (x > 0 && y > 0) {
+    x--;
+    y--;
+    matches.push([x, y]);
+  }
+  matches.reverse();
+  return { matches, d: found };
+}
+
+// src/obsidian/editorWrite.ts
+function writeMinimalEdits(editor, oldText, newText) {
+  const edits = computeEdits(oldText, newText);
+  if (edits.length === 0) return 0;
+  const changes = edits.map((e) => ({
+    from: editor.offsetToPos(e.from),
+    to: editor.offsetToPos(e.to),
+    text: e.insert
+  }));
+  editor.transaction({ changes });
+  return changes.length;
+}
+
 // src/main.ts
 var AUTO_INTERVAL_MS = 2 * 60 * 1e3;
 var STATUS_CLEAR_MS = 4e3;
+var OPEN_PASS_DELAY_MS = 50;
+var TYPING_QUIET_MS = 3e3;
 var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
   constructor() {
     super(...arguments);
@@ -1037,6 +1443,8 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
     this.idxHighlight = true;
     this.statusBarEl = null;
     this.statusTimer = 0;
+    this.openPassTimer = 0;
+    this.lastEditAt = 0;
     this.lastActiveMarkdownFile = null;
     this.cleanups = [];
     this.debouncedRefresh = (0, import_obsidian3.debounce)(() => this._refreshSidebar(), 200, true);
@@ -1064,17 +1472,24 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
       createEditorClickExtension((click, event) => this.onEditorClick(click, event))
     );
     this.registerDomEvent(activeDocument, "click", (evt) => this.onReadingClick(evt));
-    this.registerEvent(this.app.workspace.on("editor-change", () => this.debouncedRefresh()));
+    this.registerEvent(
+      this.app.workspace.on("editor-change", () => {
+        this.lastEditAt = Date.now();
+        this.debouncedRefresh();
+      })
+    );
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         this.updateLastActiveMarkdownFile(file);
         this._refreshSidebar();
-        window.setTimeout(() => this.tidyActiveEditor(true), 50);
+        this.scheduleOpenPass();
       })
     );
-    const unpatch = patchManualSave(this.app, () => this.tidyActiveEditor(true));
+    const unpatch = patchManualSave(this.app, () => this.tidyActiveEditor("save"));
     this.cleanups.push(unpatch);
-    this.registerInterval(window.setInterval(() => this.tidyActiveEditor(true), AUTO_INTERVAL_MS));
+    this.registerInterval(
+      window.setInterval(() => this.tidyActiveEditor("interval"), AUTO_INTERVAL_MS)
+    );
     this.app.workspace.onLayoutReady(() => {
       this.updateLastActiveMarkdownFile(this.app.workspace.getActiveFile());
       const button = addRightRibbonButton(
@@ -1100,7 +1515,15 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
       }
     }
     this.cleanups = [];
+    this.debouncedRefresh.cancel();
+    window.clearTimeout(this.openPassTimer);
     window.clearTimeout(this.statusTimer);
+  }
+  // Auto pass shortly after a file opens (only capabilities set to Automatic).
+  // A newer open supersedes a pending one; onunload cancels it.
+  scheduleOpenPass() {
+    window.clearTimeout(this.openPassTimer);
+    this.openPassTimer = window.setTimeout(() => this.tidyActiveEditor("open"), OPEN_PASS_DELAY_MS);
   }
   async loadSettings() {
     this.settings = migrateSettings(await this.loadData());
@@ -1122,14 +1545,22 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
   // is on the sidebar. Read from the live editor buffer so the sidebar reflects
   // unsaved edits.
   activeDocText() {
+    var _a, _b;
+    return (_b = (_a = this.targetMarkdownView()) == null ? void 0 : _a.getViewData()) != null ? _b : null;
+  }
+  // The active MarkdownView, or — when focus is elsewhere (e.g. the sidebar,
+  // whose Refresh button takes focus when clicked) — the open view of the last
+  // active markdown note. Shared by the sidebar and manual tidy so both act on
+  // the same note.
+  targetMarkdownView() {
     var _a;
     const view = this.app.workspace.getActiveViewOfType(import_obsidian3.MarkdownView);
-    if (view) return view.getViewData();
+    if (view) return view;
     const file = this.lastActiveMarkdownFile;
     if (!file) return null;
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       if (leaf.view instanceof import_obsidian3.MarkdownView && ((_a = leaf.view.file) == null ? void 0 : _a.path) === file.path) {
-        return leaf.view.getViewData();
+        return leaf.view;
       }
     }
     return null;
@@ -1207,10 +1638,12 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
   onEditorClick(click, _event) {
     var _a;
     if (!this.idxHighlight) return false;
-    const label = refLabelAtOffset(
-      click.docText,
+    const label = refLabelAtClick(
+      click.lineText,
+      click.lineFrom,
+      click.offset,
       parseDelimiters(this.settings.excludedDelimiters),
-      click.offset
+      click.docText
     );
     if (label) (_a = this.getSidebarView()) == null ? void 0 : _a.highlight(label);
     return false;
@@ -1220,28 +1653,37 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
     if (!this.idxHighlight) return;
     const el = closestFootnoteRef(evt.target);
     if (!el) return;
-    const root = (_a = el.closest(".markdown-preview-view")) != null ? _a : activeDocument.body;
-    const index = footnoteRefIndexInRoot(el, root);
-    if (index < 0) return;
     const text = this.activeDocText();
     if (text === null) return;
-    const label = refLabelByIndex(text, parseDelimiters(this.settings.excludedDelimiters), index);
+    const pairs = parseDelimiters(this.settings.excludedDelimiters);
+    const token = footnoteRefIdentifier(el);
+    let label = token ? refLabelForRenderedId(text, pairs, token) : null;
+    if (!label) {
+      const root = (_a = el.closest(".markdown-preview-view")) != null ? _a : activeDocument.body;
+      const index = footnoteRefIndexInRoot(el, root);
+      if (index >= 0) label = refLabelByIndex(text, pairs, index);
+    }
     if (label) (_b = this.getSidebarView()) == null ? void 0 : _b.highlight(label);
   }
   // ── Tidy execution ─────────────────────────────────────────────────────────
   // Manual invocation (command palette / sidebar refresh button): runs every
   // enabled capability regardless of its manual-vs-automatic setting.
   async runManualTidy() {
-    this.tidyActiveEditor(false);
+    this.tidyActiveEditor("manual");
     this._refreshSidebar();
   }
-  // Runs a tidy pass on the active markdown editor. `auto` selects between the
-  // automatic subset (capabilities whose Automatic switch is on) and the full
-  // manual set. Reading Mode is never mutated; edits go through a single editor
-  // transaction so cursor, selection, scroll, and undo are preserved.
-  tidyActiveEditor(auto) {
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian3.MarkdownView);
+  // Runs a tidy pass. A manual pass targets the active markdown editor or, when
+  // the sidebar has focus, the last active note (targetMarkdownView); automatic
+  // passes only ever touch the active editor. Automatic passes never run during
+  // an IME composition, and the recurring pass also waits until typing has been
+  // quiet for TYPING_QUIET_MS. Reading Mode is never mutated; edits go through
+  // one editor transaction of minimal changes so the caret and undo survive.
+  tidyActiveEditor(trigger) {
+    const auto = trigger !== "manual";
+    const view = auto ? this.app.workspace.getActiveViewOfType(import_obsidian3.MarkdownView) : this.targetMarkdownView();
     if (!view || view.getMode() === "preview") return;
+    if (auto && isEditorComposing(view.editor)) return;
+    if (trigger === "interval" && Date.now() - this.lastEditAt < TYPING_QUIET_MS) return;
     const options = auto ? {
       reindex: this.settings.reindexEnabled && this.settings.reindexAuto,
       consolidate: this.settings.consolidateEnabled && this.settings.consolidateAuto
@@ -1261,20 +1703,9 @@ var FootnoteMgrPlugin = class extends import_obsidian3.Plugin {
       this.debouncedRefresh();
       return;
     }
-    this.writeViaTransaction(editor, oldText, result.text);
+    writeMinimalEdits(editor, oldText, result.text);
     this.flashStatus();
     this.debouncedRefresh();
-  }
-  // The ONLY document write path: a single Obsidian Editor transaction. No
-  // vault.modify / editor.setValue writes exist anywhere in the plugin.
-  writeViaTransaction(editor, oldText, newText) {
-    const cursorOffset = editor.posToOffset(editor.getCursor());
-    const scroll = editor.getScrollInfo();
-    editor.transaction({
-      changes: [{ from: { line: 0, ch: 0 }, to: editor.offsetToPos(oldText.length), text: newText }],
-      selection: { from: editor.offsetToPos(Math.min(cursorOffset, newText.length)) }
-    });
-    editor.scrollTo(scroll.left, scroll.top);
   }
   flashStatus(message = "Footnotes tidied") {
     if (!this.statusBarEl) return;

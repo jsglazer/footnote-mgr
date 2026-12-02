@@ -5,12 +5,13 @@ import {
 	normalizeHex,
 	isValidHex,
 	toTidyConfig,
-	FENCED_CODE_DELIMITER,
+	DEFAULT_EXCLUDED_DELIMITERS,
 } from '../src/settings';
 
 describe('defaultSettings', () => {
-	it('pre-populates the exclusion list with the fenced-code delimiter', () => {
-		expect(defaultSettings().excludedDelimiters).toBe(FENCED_CODE_DELIMITER);
+	it('pre-populates the exclusion list with backtick fences, tilde fences and inline code', () => {
+		expect(defaultSettings().excludedDelimiters).toBe(DEFAULT_EXCLUDED_DELIMITERS);
+		expect(DEFAULT_EXCLUDED_DELIMITERS.split('\n')).toEqual(['```', '~~~', '`']);
 	});
 
 	it('gives consolidation and re-indexing independent enable/auto flags', () => {
@@ -43,6 +44,17 @@ describe('migrateSettings', () => {
 		expect(s.maxLines).toBe(8);
 	});
 
+	it('upgrades the old ```-only default list to the new default (Update001)', () => {
+		expect(migrateSettings({ excludedDelimiters: '```' }).excludedDelimiters).toBe(
+			DEFAULT_EXCLUDED_DELIMITERS,
+		);
+	});
+
+	it('keeps a customised exclusion list untouched', () => {
+		const custom = '```\n$$\n<!-- -->';
+		expect(migrateSettings({ excludedDelimiters: custom }).excludedDelimiters).toBe(custom);
+	});
+
 	it('ignores an out-of-shape highlightStyle and keeps defaults', () => {
 		const s = migrateSettings({ highlightStyle: 'nope' });
 		expect(s.highlightStyle).toEqual(defaultSettings().highlightStyle);
@@ -56,7 +68,7 @@ describe('toTidyConfig', () => {
 		s.consolidateHeadingText = 'Notes';
 		s.consolidateHeadingLevel = 3;
 		expect(toTidyConfig(s)).toEqual({
-			delimiters: '```',
+			delimiters: DEFAULT_EXCLUDED_DELIMITERS,
 			consolidate: { target: 'heading', headingText: 'Notes', headingLevel: 3 },
 		});
 	});

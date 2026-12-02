@@ -16,7 +16,8 @@ import {
 
 // Label = one or more non-whitespace, non-']' characters (matches Obsidian /
 // Pandoc footnote labels: numeric like `1` or named like `note-a`).
-const REF_PATTERN = /\[\^([^\]\s]+)\]/g;
+export const REF_PATTERN_SOURCE = '\\[\\^([^\\]\\s]+)\\]';
+const REF_PATTERN = new RegExp(REF_PATTERN_SOURCE, 'g');
 
 // A definition line: up to 3 spaces of indent, then `[^label]:`.
 const DEF_LINE = /^( {0,3})\[\^([^\]\s]+)\]:/;
@@ -131,7 +132,7 @@ function parseReferences(
 
 // True when the `[^label]` at [start, end) is the head of a definition: the
 // next character is ':' and only up to three spaces precede it on the line.
-function isDefinitionHead(text: string, start: number, end: number): boolean {
+export function isDefinitionHead(text: string, start: number, end: number): boolean {
 	if (text[end] !== ':') return false;
 	let spaces = 0;
 	for (let j = start - 1; j >= 0; j--) {

@@ -73,3 +73,51 @@ describe('consolidateDocument — safety', () => {
 		expect(consolidateDocument('plain text', CODE, END).changed).toBe(false);
 	});
 });
+
+// Update001 regression: consolidation used to collapse every blank-line run in
+// the whole note (normalizeBlankLines), silently rewriting fenced code.
+describe('consolidateDocument — preserves non-footnote content (Update001)', () => {
+	const DEFAULTS = parseDelimiters('```\n~~~\n`');
+
+	it('keeps consecutive blank lines inside a fenced code block byte-for-byte', () => {
+		const code = '```python\na = 1\n\n\nb = 2\n```';
+		const text = `Intro[^1].\n\n[^1]: one\n\n${code}\n\nMore[^2].\n\n[^2]: two`;
+		const { text: out } = consolidateDocument(text, CODE, END);
+		expect(out).toContain(code);
+		expect(out).toBe(`Intro[^1].\n\n${code}\n\nMore[^2].\n\n[^1]: one\n\n[^2]: two\n`);
+	});
+
+	it('keeps blank lines inside a ~~~ fence with the default exclusions', () => {
+		const code = '~~~\nx\n\n\n\ny\n~~~';
+		const text = `A[^1].\n\n${code}\n\n[^1]: one\n\nB.`;
+		const { text: out } = consolidateDocument(text, DEFAULTS, END);
+		expect(out).toContain(code);
+	});
+
+	it('leaves double blank lines in prose alone when they do not border a definition', () => {
+		const text = 'Para one[^1].\n\n\nPara two.\n\n[^1]: one\n';
+		const { text: out, changed } = consolidateDocument(text, CODE, END);
+		expect(out).toBe(text);
+		expect(changed).toBe(false);
+	});
+
+	it('does not touch leading blank lines or whitespace-only lines away from definitions', () => {
+		const text = '\n\nTitle\n   \nBody[^1].\n\n[^1]: one\n';
+		const { text: out } = consolidateDocument(text, CODE, END);
+		expect(out).toBe(text);
+	});
+
+	it('only collapses the blank lines that border a removed definition', () => {
+		const text = 'a[^1]\n\n\n[^1]: one\n\n\nb\n\n\nc';
+		const { text: out } = consolidateDocument(text, CODE, END);
+		expect(out).toBe('a[^1]\n\nb\n\n\nc\n\n[^1]: one\n');
+	});
+
+	it('is still idempotent after preserving content', () => {
+		const text = '```\nq\n\n\nr\n```\n\nx[^2] y[^1]\n\n\n\n[^1]: one\n[^2]: two\n\n\nz';
+		const once = consolidateDocument(text, CODE, END).text;
+		expect(consolidateDocument(once, CODE, END).changed).toBe(false);
+		const h = consolidateDocument(text, CODE, HEADING).text;
+		expect(consolidateDocument(h, CODE, HEADING).changed).toBe(false);
+	});
+});

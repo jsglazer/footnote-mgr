@@ -13,6 +13,7 @@ export class FootnoteSidebarView extends ItemView {
 	private plugin: FootnoteMgrPlugin;
 	private rowsByLabel = new Map<string, HTMLElement>();
 	private highlighted: string | null = null;
+	private renderedPath: string | null = null; // note the list was last built for
 
 	constructor(leaf: WorkspaceLeaf, plugin: FootnoteMgrPlugin) {
 		super(leaf);
@@ -33,12 +34,25 @@ export class FootnoteSidebarView extends ItemView {
 		this.render();
 	}
 
+	// Rebuild the list. A row highlighted before the rebuild (Idx) is
+	// re-highlighted afterwards — without scrolling — so typing in the note
+	// (which re-renders every ~200 ms) no longer silently drops the highlight.
 	render(): void {
-		const root = this.containerEl.children[1] as HTMLElement;
+		const root = this.contentEl;
+		const path = this.plugin.getActiveMarkdownFile()?.path ?? null;
+		// Keep the highlight only across re-renders of the same note.
+		const keep = path === this.renderedPath ? this.highlighted : null;
+		this.renderedPath = path;
 		root.empty();
 		root.addClass('fm-sidebar');
 		this.rowsByLabel.clear();
+		this.highlighted = null;
 
+		this.renderContent(root);
+		if (keep !== null) this.applyHighlight(keep, false);
+	}
+
+	private renderContent(root: HTMLElement): void {
 		root.createEl('div', { text: 'Footnotes', cls: 'fm-sidebar-title' });
 
 		const file = this.plugin.getActiveMarkdownFile();
@@ -124,13 +138,22 @@ export class FootnoteSidebarView extends ItemView {
 	// Highlight the row for `label` (clearing any prior highlight) and scroll it
 	// into view. Called when a reference is clicked in the document with Idx on.
 	highlight(label: string): void {
+		this.applyHighlight(label, true);
+	}
+
+	// Current highlighted label (null when none). Exposed for tests.
+	get highlightedLabel(): string | null {
+		return this.highlighted;
+	}
+
+	private applyHighlight(label: string, scroll: boolean): void {
 		this.clearHighlight();
 		const row = this.rowsByLabel.get(label);
 		if (!row) return;
 		const c = highlightColors(this.plugin.settings.highlightStyle);
 		row.addClass('fm-row-highlight');
 		row.setCssStyles({ color: c.fontColor, backgroundColor: c.backgroundColor });
-		row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+		if (scroll) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
 		this.highlighted = label;
 	}
 
